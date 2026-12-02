@@ -1,0 +1,7 @@
+# 云端构建最小仓
+*.o
+*.dylib
+_theos/
+packages/
+dist/
+.DS_Store

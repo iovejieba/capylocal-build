@@ -1,0 +1,9 @@
+Package: com.yg.capylocal
+Name: CapyLocal
+Version: 0.2.0
+Architecture: iphoneos-arm64
+Description: In-process mock of CapyPlayer subscription backend (TLS server on 127.0.0.1, no external proxy)
+Maintainer: YG
+Author: YG
+Section: Tweaks
+Depends: mobilesubstrate, firmware (>= 16.0)

@@ -1,0 +1,167 @@
+name: Build CapyLocal
+
+# 在 Ubuntu runner 上交叉编译 CapyLocal.dylib
+#
+# 为什么不用 macOS runner：
+#   免费账号的 macOS runner 排队时间不可控（实测 10~30 分钟，经常卡在 queued）。
+#   Linux runner 秒起，配官方 iOS SDK + ldid 预编译二进制效果一样。
+#
+# 关键点：
+#   * Theos 提供官方 iOS SDK 分发（theos/sdks）
+#   * ldid 用 ProcursusTeam/ldid 的 Linux x86_64 预编译版
+#   * 构建产物必须带 LC_CODE_SIGNATURE，否则 TrollStore 无法重签 → 启动闪退
+
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - 'solve/hook/capylocal/**'
+      - '.github/workflows/build-capylocal.yml'
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+
+    env:
+      THEOS: ${{ github.workspace }}/theos
+      SDK_VERSION: '16.5'
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install deps + ldid
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq clang llvm lld make git curl xz-utils file zip unzip libssl-dev pkg-config
+
+          echo "=== 下载 ldid (Linux 预编译) ==="
+          curl -fsSL -o /tmp/ldid \
+            https://github.com/ProcursusTeam/ldid/releases/download/v2.1.5-procursus8/ldid_linux_x86_64
+          chmod +x /tmp/ldid
+          sudo mv /tmp/ldid /usr/local/bin/ldid
+          ldid -version || echo "(ldid ok)"
+
+          echo "=== 工具 ==="
+          clang --version | head -1
+          for t in llvm-lipo llvm-otool-lld lipo otool; do
+            printf "  %-16s " "$t"; command -v "$t" || echo "(missing)"
+          done
+
+      - name: Setup Theos
+        run: |
+          set -euo pipefail
+          git clone --recursive --depth 1 https://github.com/theos/theos.git "$THEOS"
+          echo "THEOS_MAKE_PATH=$THEOS/makefiles" >> "$GITHUB_ENV"
+          mkdir -p "$THEOS/sdks"
+          curl -fsSL https://github.com/theos/sdks/archive/refs/heads/master.tar.gz -o /tmp/sdks.tar.gz
+          tar -xzf /tmp/sdks.tar.gz -C /tmp
+          if [ -d "/tmp/sdks-master/iPhoneOS${SDK_VERSION}.sdk" ]; then
+            cp -r "/tmp/sdks-master/iPhoneOS${SDK_VERSION}.sdk" "$THEOS/sdks/"
+          else
+            echo "16.5 不存在，回退 15.6"
+            cp -r /tmp/sdks-master/iPhoneOS15.6.sdk "$THEOS/sdks/"
+            echo "SDK_VERSION=15.6" >> "$GITHUB_ENV"
+          fi
+          ls -d "$THEOS/sdks"/*.sdk
+
+          # ── 关键：Linux 上没有 Theos 的 iphone toolchain ──
+          # Theos 默认找 $THEOS/toolchain/linux/iphone/bin/clang，
+          # 那个目录在 Linux 发行版里是给 macOS 用的符号链接，实际不存在。
+          # 用系统 LLVM 工具替代：建目录 + 软链。
+          #
+          # 注意 strip：GNU strip 不认 Mach-O，必须用 llvm-strip。
+          TC="$THEOS/toolchain/linux/iphone/bin"
+          mkdir -p "$TC"
+
+          link_tool () {
+            local name="$1"; shift
+            for cand in "$@"; do
+              if command -v "$cand" >/dev/null 2>&1; then
+                ln -sf "$(command -v "$cand")" "$TC/$name"
+                echo "  $name -> $(command -v "$cand")"
+                return 0
+              fi
+            done
+            echo "  !! $name 找不到"
+            return 1
+          }
+
+          link_tool clang    clang clang-21 clang-18 clang-17
+          link_tool clang++  clang++ clang++-21 clang++-18 clang++-17
+          link_tool strip    llvm-strip llvm-strip-21 llvm-strip-18 llvm-strip-17
+          link_tool ldid     ldid
+          ls -la "$TC"
+
+      - name: Build
+        run: |
+          set -euo pipefail
+          cd solve/hook/capylocal
+          make clean || true
+
+          # Theos 需要知道 SDK 在哪、sigma 工具在哪
+          export THEOS="$THEOS"
+          make FINALPACKAGE=1 DEBUG=0 2>&1 | tail -50
+
+          find .theos -name '*.dylib' -exec ls -la {} \;
+
+      - name: Sign + verify
+        run: |
+          set -euo pipefail
+          cd solve/hook/capylocal
+          DYLIB=$(find .theos -name 'CapyLocal.dylib' | head -1)
+          [ -n "$DYLIB" ] || { echo "::error::dylib not found"; exit 1; }
+          cp "$DYLIB" dist-CapyLocal.dylib
+
+          echo "=== 签名（Theos 可能已签，这里兜底再签一次）==="
+          ldid -S dist-CapyLocal.dylib
+
+          echo "=== 验证 ==="
+          file dist-CapyLocal.dylib || true
+          ls -la dist-CapyLocal.dylib
+
+          python3 - <<'PY'
+          import struct, sys
+          d = open('dist-CapyLocal.dylib','rb').read()
+          n = struct.unpack('<I', d[16:20])[0]
+          off, sig = 32, None
+          for _ in range(n):
+              c, s = struct.unpack('<II', d[off:off+8])
+              if c == 0x1D:
+                  sig = struct.unpack('<II', d[off+8:off+16])
+              off += s
+          if not sig:
+              print("::error::缺 LC_CODE_SIGNATURE，装上去会闪退")
+              sys.exit(1)
+          print(f"CODE_SIGNATURE off={sig[0]:#x} size={sig[1]}")
+          print(f"size={len(d)}")
+
+          checks = [b'pro_lifetime', b'/subscriptions/status', b'has_subscription',
+                    b'MIIJgQIBAzCCC', b'c747b5b605b32ea39bdb9b0ce73bd3efb18d1a05a407bbf1c82d80bb76672fb1',
+                    b'BY: HLKK']
+          bad = 0
+          for p in checks:
+              n2 = d.count(p)
+              print(f"  {p.decode('utf-8','replace')[:60]:62s} {n2}")
+              if n2 == 0: bad = 1
+          if bad:
+              print("::error::关键内容缺失")
+              sys.exit(1)
+          PY
+
+          echo "=== 无 substrate 依赖检查 ==="
+          if strings -a dist-CapyLocal.dylib | grep -qi substrate; then
+            echo "::error::CydiaSubstrate 依赖泄漏"
+            exit 1
+          fi
+          echo "OK"
+
+      - name: Upload
+        uses: actions/upload-artifact@v4
+        with:
+          name: dylib
+          path: solve/hook/capylocal/dist-CapyLocal.dylib
+          if-no-files-found: error
+          retention-days: 30
